@@ -984,6 +984,32 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req)
 }
 
+// enforceOodUser restricts access to the user that owns the running process
+// Open OnDemand authenticates the user and forwards their identity in the
+// X-Forwarded-User header. If the forwarded user does not match the process
+// owner, adaptr returns HTTP 403 Forbidden and does not proxy the request.
+// Health checks are exempt so liveness and readiness probes are always allowed.
+func enforceOodUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if r.Header.Get("X-Forwarded-User") != os.Getenv("USER") {
+			log.Printf(
+				"adaptr: forbidden proxy user=%q expected=%q",
+				r.Header.Get("X-Forwarded-User"),
+				os.Getenv("USER"),
+			)
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 // runDirectProxy starts a single HTTP server on externalPort that acts as a
 // transparent path adapter for all requests to target (host:port). WebSocket
 // upgrade requests are handled via a raw TCP pipe so that the full duplex stream
@@ -1264,7 +1290,7 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 	addr := fmt.Sprintf("0.0.0.0:%d", externalPort)
 	srv := &http.Server{
 		Addr:    addr,
-		Handler: mux,
+		Handler: enforceOodUser(mux),
 		// No read/write timeouts: streaming responses and long-lived WebSocket
 		// connections would be killed prematurely by a fixed timeout.
 	}
