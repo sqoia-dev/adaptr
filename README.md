@@ -204,7 +204,7 @@ Each setting can be passed as a command-line flag or environment variable. When 
 | `--external-port` | `EXTERNAL_PORT` | `8080` | Port for inbound HTTP traffic (browsers, OOD, nginx, etc.) |
 | `--base-path` | `BASE_PATH` | — | Subpath prefix (e.g. `/rnode/gnode001/46681`). Only `[a-zA-Z0-9/_.-]` characters allowed. Injects `<base href>` and seeds `sessionStorage`. |
 | `--rewrite-html` | `REWRITE_HTML` | `true` | Enable/disable all HTML/CSS/JS rewriting and script injection. Set to `false` to disable. |
-| — | `PASSTHROUGH_PATHS` | — | Comma-separated path prefixes to skip rewriting (e.g. `/api,/static`). Requests to these paths are proxied unmodified. |
+| — | `PASSTHROUGH_PATHS` | — | Comma-separated path prefixes to skip rewriting (e.g. `/api,/static`). Matching is on path-segment boundaries, so `/api` matches `/api/v1` but not `/apiary`. Requests to these paths are proxied unmodified. |
 | — | `MAX_REWRITE_BODY_BYTES` | `10485760` | Maximum response body size in bytes for rewriting (default 10 MB). Responses larger than this are passed through unchanged. |
 
 **Port mapping:** The `-p` host mapping must match the configured port. The container listens on the port you configure.
@@ -378,6 +378,7 @@ Single server, single port. No external dependencies.
 | Endpoint | Description |
 |----------|-------------|
 | `GET /health` | Returns `{"status":"ok"}` |
+| `GET /_adaptr/health` | Same liveness payload as `/health`. Use this if the upstream app already serves `/health`. |
 
 ---
 
@@ -419,7 +420,7 @@ If a JS or CSS bundle exceeds `MAX_REWRITE_BODY_BYTES` (default 10 MB), adaptr p
 
 **App uses brotli compression**
 
-Since v0.4.0, adaptr automatically strips `Accept-Encoding: br` before forwarding requests to the upstream. This ensures the upstream returns gzip or uncompressed responses that adaptr can decompress, rewrite, and re-compress. No configuration needed.
+adaptr asks the upstream for `gzip` only. Brotli and deflate are not decoded, so those encodings are not advertised. If an upstream still returns an unsupported `Content-Encoding`, adaptr passes the response through unmodified rather than rewriting compressed bytes.
 
 **Service Worker not registering**
 

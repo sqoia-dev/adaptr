@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -153,54 +154,54 @@ func main() {
 
 	flag.Parse()
 
-	// Accept env vars — useful inside Docker.
+	cfg := defaultProxyConfig()
+	cfg.externalPort = *externalPort
+	cfg.target = *target
+	cfg.rewriteHTML = *rewriteHTML
+	cfg.basePath = *basePathFlag
+
+	// Accept env vars — useful inside Docker. Flags lose to env when env is set,
+	// matching the previous behaviour.
 	if p := os.Getenv("EXTERNAL_PORT"); p != "" {
-		fmt.Sscanf(p, "%d", externalPort)
+		port, err := parsePort(p)
+		if err != nil {
+			log.Fatalf("EXTERNAL_PORT: %v", err)
+		}
+		cfg.externalPort = port
+	} else if cfg.externalPort < 1 || cfg.externalPort > 65535 {
+		log.Fatalf("external-port %d out of range 1-65535", cfg.externalPort)
 	}
 	if t := os.Getenv("TARGET"); t != "" {
-		*target = t
+		cfg.target = t
 	}
 	if v := os.Getenv("REWRITE_HTML"); v != "" {
-		*rewriteHTML = v != "false" && v != "0" && v != "no"
+		cfg.rewriteHTML = parseBoolish(v)
 	}
 	if bp := os.Getenv("BASE_PATH"); bp != "" {
-		*basePathFlag = bp
+		cfg.basePath = bp
 	}
 	if pp := os.Getenv("PASSTHROUGH_PATHS"); pp != "" {
-		for _, p := range strings.Split(pp, ",") {
-			p = strings.TrimSpace(p)
-			if p != "" {
-				passthroughPaths = append(passthroughPaths, p)
-			}
-		}
+		cfg.passthroughPaths = parsePassthroughPaths(pp)
 	}
 	if mb := os.Getenv("MAX_REWRITE_BODY_BYTES"); mb != "" {
-		var n int64
-		if _, err := fmt.Sscanf(mb, "%d", &n); err == nil && n > 0 {
-			maxRewriteBodyBytes = n
+		n, err := parsePositiveInt64(mb)
+		if err != nil {
+			log.Fatalf("MAX_REWRITE_BODY_BYTES: %v", err)
 		}
+		cfg.maxRewriteBodyBytes = n
 	}
 
-	if *target == "" {
+	if cfg.target == "" {
 		log.Fatal("TARGET or --target is required")
 	}
 
-	// Normalise base path: must start with "/" and must NOT end with "/".
-	if *basePathFlag != "" {
-		bp := *basePathFlag
-		if !strings.HasPrefix(bp, "/") {
-			bp = "/" + bp
-		}
-		bp = strings.TrimRight(bp, "/")
-		// Validate BASE_PATH against allowlist to prevent XSS via injection
-		// into <base href="...">. Only alphanumerics, slash, underscore, dash, dot.
-		if !basePathRe.MatchString(bp) {
-			log.Fatalf("BASE_PATH %q contains invalid characters (allowed: [a-zA-Z0-9/_.-])", bp)
-		}
-		basePath = bp
+	bp, err := normalizeBasePath(cfg.basePath)
+	if err != nil {
+		log.Fatal(err)
 	}
+	cfg.basePath = bp
 
-	runDirectProxy(*target, *externalPort, *rewriteHTML)
+	runDirectProxy(cfg)
 }
 
 // swScript is the Service Worker JavaScript served at <basePath>/sw.js.
@@ -249,15 +250,24 @@ self.addEventListener('activate', function(event) { event.waitUntil(clients.clai
 // browser would send those requests to the wrong location and they would never
 // reach the proxy.
 //
+// When BASE_PATH is configured, that value is baked into the script so deep
+// links such as /myapp/dashboard do not treat the SPA route as the subpath.
 // The base path b is persisted in sessionStorage so that SPA routers that call
 // history.pushState (changing window.location.pathname) do not invalidate b on
 // a subsequent hard reload.
-const rewriteScript = `<script>(function(){` +
-	// Read base path from sessionStorage so that hard reloads after
-	// history.pushState still use the original proxy subpath, not the SPA route.
-	`var sk='__adaptr_base';var b=sessionStorage.getItem(sk);` +
-	`if(!b){b=window.location.pathname.replace(/\/$/,'');sessionStorage.setItem(sk,b)}` +
-	`if(!b)return;` +
+func rewriteScriptFor(configuredBase string) string {
+	baseInit := `var sk='__adaptr_base';var b=sessionStorage.getItem(sk);` +
+		`if(!b){b=window.location.pathname.replace(/\/$/,'');sessionStorage.setItem(sk,b)}` +
+		`if(!b)return;`
+	if configuredBase != "" {
+		baseInit = `var sk='__adaptr_base';var b='` + configuredBase + `';sessionStorage.setItem(sk,b);`
+	}
+	return rewriteScriptPrefix + baseInit + rewriteScriptSuffix
+}
+
+const rewriteScriptPrefix = `<script>(function(){`
+
+const rewriteScriptSuffix = `` +
 	// Save original history methods before use. oRS is used by the
 	// readystatechange URL strip below; oPS is kept for symmetry and
 	// in case future patches need it.
@@ -318,14 +328,14 @@ const rewriteScript = `<script>(function(){` +
 	// above. We do NOT dispatch a synthetic popstate event — that causes React
 	// Router to re-read pathname and break routing.
 	`history.pushState=function(s,t,u){` +
-	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(b)){u=b+u}` +
+	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&u!==b&&!u.startsWith(b+'/')){u=b+u}` +
 	`return oPS(s,t,u)};` +
 	// replaceState patch: same logic as pushState patch. oRS is the original
 	// (unpatched) replaceState saved above. The readystatechange handler's
 	// oRS(null,'',cl+qs+hh) call uses the saved original oRS, so the initial
 	// URL strip still works correctly — it does NOT go through this patch.
 	`history.replaceState=function(s,t,u){` +
-	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(b)){u=b+u}` +
+	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&u!==b&&!u.startsWith(b+'/')){u=b+u}` +
 	`return oRS(s,t,u)};` +
 	// Location prototype patches: intercept window.location.replace(),
 	// window.location.assign(), and window.location.href= assignments that
@@ -404,9 +414,11 @@ const rewriteScript = `<script>(function(){` +
 	// Defined as a local var so all patches below can share the same logic.
 	`var rewriteURL=function(u){` +
 	`if(typeof u!=='string')return u;` +
-	`if(u.startsWith('/')&&!u.startsWith('//')){return b+u}` +
+	`if(u.startsWith('/')&&!u.startsWith('//')){` +
+	`if(u===b||u.startsWith(b+'/')||u.startsWith(b+'?')||u.startsWith(b+'#'))return u;` +
+	`return b+u}` +
 	`var o=window.location.origin+'/';` +
-	`if(u.startsWith(o)&&!u.startsWith(window.location.origin+b+'/')){` +
+	`if(u.startsWith(o)&&u!==window.location.origin+b&&!u.startsWith(window.location.origin+b+'/')){` +
 	`return window.location.origin+b+'/'+u.slice(o.length)}` +
 	`return u};` +
 	// Patch fetch: handle both string URLs and Request objects.
@@ -418,7 +430,7 @@ const rewriteScript = `<script>(function(){` +
 	`else if(u instanceof Request){` +
 	`var ru=u.url;` +
 	`var parsed=new URL(ru);` +
-	`if(parsed.origin===window.location.origin&&parsed.pathname.startsWith('/')&&!parsed.pathname.startsWith(b)){` +
+	`if(parsed.origin===window.location.origin&&parsed.pathname.startsWith('/')&&parsed.pathname!==b&&!parsed.pathname.startsWith(b+'/')){` +
 	`u=new Request(parsed.origin+b+parsed.pathname+parsed.search+parsed.hash,u)}}` +
 	`return F.call(this,u,o)};` +
 	// Fix 1: XHR patch — build a copy of arguments so the modified URL is passed.
@@ -433,7 +445,7 @@ const rewriteScript = `<script>(function(){` +
 	// because the protocol component (ws vs wss) may differ from http/https.
 	`var W=window.WebSocket;window.WebSocket=function(u,p){` +
 	`if(typeof u==='string'){` +
-	`if(u.startsWith('/')&&!u.startsWith('//')){u=b+u}` +
+	`if(u.startsWith('/')&&!u.startsWith('//')){if(u!==b&&!u.startsWith(b+'/'))u=b+u}` +
 	`else{` +
 	// Path 1: same-origin check via derived ws:// / wss:// origin prefix.
 	`var wo=window.location.origin.replace(/^http/,'ws')+'/';` +
@@ -465,7 +477,7 @@ const rewriteScript = `<script>(function(){` +
 	`if(t==='LINK'||t==='SCRIPT'||t==='IMG'){` +
 	`var a=t==='LINK'?'href':'src';` +
 	`var v=n.getAttribute(a);` +
-	`if(v&&v.startsWith('/')&&!v.startsWith('//')&&!v.startsWith(b)){n.setAttribute(a,b+v)}}` +
+	`if(v&&v.startsWith('/')&&!v.startsWith('//')&&v!==b&&!v.startsWith(b+'/')){n.setAttribute(a,b+v)}}` +
 	`})})}).observe(document.documentElement,{childList:true,subtree:true});` +
 	// Click interceptor for <a> tags with absolute href paths.
 	// AnythingLLM's workspace sidebar uses raw <a href="/workspace/slug">
@@ -500,8 +512,8 @@ const rewriteScript = `<script>(function(){` +
 	`if('serviceWorker' in navigator){` +
 	`var oSWR=navigator.serviceWorker.register.bind(navigator.serviceWorker);` +
 	`navigator.serviceWorker.register=function(u,o){` +
-	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//'))u=b+u;` +
-	`if(o&&o.scope&&typeof o.scope==='string'&&o.scope.startsWith('/'))o.scope=b+o.scope;` +
+	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&u!==b&&!u.startsWith(b+'/'))u=b+u;` +
+	`if(o&&o.scope&&typeof o.scope==='string'&&o.scope.startsWith('/')&&o.scope!==b&&!o.scope.startsWith(b+'/'))o.scope=b+o.scope;` +
 	`return oSWR(u,o)};` +
 	`}` +
 	`})()</script>`
@@ -925,12 +937,9 @@ func rewriteManifestPathField(m map[string]interface{}, field string) {
 // affecting asset resolution, because document.baseURI is now controlled by
 // <base>, not window.location.
 func injectAfterHead(s string) string {
-	// Only lowercase the first 512 bytes — <head> is always in the preamble.
-	prefixLen := 512
-	if prefixLen > len(s) {
-		prefixLen = len(s)
-	}
-	lower := strings.ToLower(s[:prefixLen])
+	// Search the whole document: a long preamble (comments, CSP meta, etc.)
+	// can push <head> past a short prefix window.
+	lower := strings.ToLower(s)
 	// Match <head> or <head ...> — find the closing ">" of the opening tag.
 	headIdx := strings.Index(lower, "<head")
 	if headIdx == -1 {
@@ -948,14 +957,10 @@ func injectAfterHead(s string) string {
 }
 
 // isPassthrough returns true if the request path matches any configured
-// passthrough prefix. Passthrough responses are forwarded without rewriting.
+// passthrough prefix on a path-segment boundary. Passthrough responses are
+// forwarded without rewriting.
 func isPassthrough(reqPath string) bool {
-	for _, prefix := range passthroughPaths {
-		if strings.HasPrefix(reqPath, prefix) {
-			return true
-		}
-	}
-	return false
+	return isPassthroughPath(reqPath, passthroughPaths)
 }
 
 // retryTransport wraps an http.RoundTripper and retries once on transient
@@ -995,7 +1000,61 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // interceptor script is injected after <head>. This fixes SPAs served behind
 // a subpath adapter layer (e.g. Open OnDemand's /rnode/…/ prefix) that embed
 // absolute paths like src="/index.js" in their HTML.
-func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
+func runDirectProxy(cfg proxyConfig) {
+	handler := newDirectProxyHandler(cfg)
+
+	addr := fmt.Sprintf("0.0.0.0:%d", cfg.externalPort)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// No WriteTimeout: streaming responses and long-lived WebSocket
+		// connections would be killed prematurely by a fixed timeout.
+	}
+
+	target := strings.TrimPrefix(strings.TrimPrefix(cfg.target, "http://"), "https://")
+	log.Printf("adaptr v%s (commit: %s)", version, gitCommit)
+	log.Printf("adaptr direct mode → %s", target)
+	log.Printf("listening on %s", addr)
+	log.Printf("max rewrite body: %d bytes", cfg.maxRewriteBodyBytes)
+	if len(cfg.passthroughPaths) > 0 {
+		log.Printf("passthrough paths: %s", strings.Join(cfg.passthroughPaths, ", "))
+	}
+	if cfg.rewriteHTML {
+		log.Printf("html rewriting: enabled (set REWRITE_HTML=false or --rewrite-html=false to disable)")
+		if cfg.basePath != "" {
+			log.Printf("base-path injection: enabled (base href=%s/)", cfg.basePath)
+		} else {
+			log.Printf("base-path injection: disabled (set --base-path or BASE_PATH to enable)")
+		}
+	} else {
+		log.Printf("html rewriting: disabled")
+	}
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-quit
+		log.Printf("adaptr: shutting down gracefully (30s timeout)")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx) //nolint:errcheck
+	}()
+
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("direct proxy server error: %v", err)
+	}
+}
+
+// newDirectProxyHandler builds the HTTP handler used by the process and by tests.
+func newDirectProxyHandler(cfg proxyConfig) http.Handler {
+	basePath = cfg.basePath
+	passthroughPaths = cfg.passthroughPaths
+	maxRewriteBodyBytes = cfg.maxRewriteBodyBytes
+	rewriteHTMLEnabled := cfg.rewriteHTML
+
+	target := cfg.target
 	// Normalise: strip any leading scheme the caller may have included.
 	target = strings.TrimPrefix(target, "http://")
 	target = strings.TrimPrefix(target, "https://")
@@ -1031,34 +1090,15 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 		origDirector(req)
 		// Strip basePath prefix before forwarding to backend.
 		// The backend app knows nothing about OOD's subpath prefix.
-		if basePath != "" {
-			p := req.URL.Path
-			if strings.HasPrefix(p, basePath+"/") {
-				req.URL.Path = p[len(basePath):]
-			} else if p == basePath {
-				req.URL.Path = "/"
-			}
-			if req.URL.RawPath != "" {
-				rp := req.URL.RawPath
-				if strings.HasPrefix(rp, basePath+"/") {
-					req.URL.RawPath = rp[len(basePath):]
-				} else if rp == basePath {
-					req.URL.RawPath = "/"
-				}
-			}
+		req.URL.Path = stripBasePath(req.URL.Path, basePath)
+		if req.URL.RawPath != "" {
+			req.URL.RawPath = stripBasePath(req.URL.RawPath, basePath)
 		}
-		// Strip Accept-Encoding: br so the upstream responds with gzip or plain,
-		// which adaptr can decode for rewriting. Brotli cannot be decoded with
-		// stdlib and would skip all rewriting if allowed through.
-		req.Header.Set("Accept-Encoding", "gzip, deflate")
-		// Ensure the downstream app sees a clean X-Forwarded-For chain.
-		if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
-			if prior, ok := req.Header["X-Forwarded-For"]; ok {
-				req.Header.Set("X-Forwarded-For", strings.Join(prior, ", ")+", "+clientIP)
-			} else {
-				req.Header.Set("X-Forwarded-For", clientIP)
-			}
-		}
+		// Request gzip or identity only. Brotli cannot be decoded with stdlib,
+		// and advertising deflate without a decoder would corrupt rewritten bodies.
+		req.Header.Set("Accept-Encoding", "gzip")
+		// ReverseProxy appends X-Forwarded-For after Director returns. Do not
+		// also append here — that duplicated the client IP on every request.
 	}
 
 	rp.ModifyResponse = func(resp *http.Response) error {
@@ -1076,6 +1116,13 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 			return nil
 		}
 
+		if resp.Request.Method == http.MethodHead ||
+			resp.StatusCode == http.StatusNoContent ||
+			resp.StatusCode == http.StatusNotModified {
+			logRequest("")
+			return nil
+		}
+
 		// Skip rewriting for passthrough paths (API, CDN, etc.).
 		if isPassthrough(resp.Request.URL.Path) {
 			logRequest(" [passthrough]")
@@ -1086,7 +1133,11 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		isHTML := strings.Contains(ct, "text/html")
 		isCSS := strings.Contains(ct, "text/css")
-		isJS := strings.Contains(ct, "application/javascript") || strings.Contains(ct, "text/javascript")
+		isJS := strings.Contains(ct, "application/javascript") ||
+			strings.Contains(ct, "text/javascript") ||
+			strings.Contains(ct, "application/ecmascript") ||
+			strings.Contains(ct, "text/ecmascript") ||
+			strings.Contains(ct, "application/x-javascript")
 		isJSON := strings.Contains(ct, "application/json") || strings.Contains(ct, "application/manifest+json")
 		isManifest := isJSON && strings.HasSuffix(resp.Request.URL.Path, "manifest.json")
 
@@ -1119,7 +1170,15 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 			return nil
 		}
 
-		ce := resp.Header.Get("Content-Encoding")
+		ce := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+		ceLower := strings.ToLower(ce)
+		if ceLower != "" && ceLower != "identity" && ceLower != "gzip" {
+			// Unknown encoding (deflate, br, …): pass through rather than
+			// rewriting compressed bytes as if they were text.
+			log.Printf("rewrite: skipping %s (unsupported Content-Encoding %q)", path, ce)
+			logRequest(" [encoding]")
+			return nil
+		}
 
 		// Tee the raw (possibly compressed) body so that if the decompressed
 		// content exceeds the size cap, we can pass through the original
@@ -1128,15 +1187,22 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 		rawReader := io.TeeReader(resp.Body, &rawBuf)
 
 		var bodyReader io.Reader = rawReader
+		var gzipReader *gzip.Reader
 
-		if ce == "gzip" {
+		if ceLower == "gzip" {
 			gr, err := gzip.NewReader(rawReader)
 			if err != nil {
 				log.Printf("rewrite: gzip reader error for %s: %v", path, err)
+				_, _ = io.Copy(&rawBuf, resp.Body)
+				resp.Body.Close()
+				resp.Body = io.NopCloser(&rawBuf)
+				resp.ContentLength = int64(rawBuf.Len())
+				resp.Header.Set("Content-Length", strconv.Itoa(rawBuf.Len()))
+				resp.Header.Del("Transfer-Encoding")
 				logRequest("")
 				return nil
 			}
-			defer gr.Close()
+			gzipReader = gr
 			bodyReader = gr
 		}
 
@@ -1146,8 +1212,11 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 
 		// Read the entire (possibly decompressed) body so we can rewrite it.
 		original, err := io.ReadAll(limitedReader)
-		resp.Body.Close()
 		if err != nil {
+			if gzipReader != nil {
+				gzipReader.Close()
+			}
+			resp.Body.Close()
 			return err
 		}
 
@@ -1156,15 +1225,24 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 		if int64(len(original)) > maxRewriteBodyBytes {
 			log.Printf("rewrite: skipping %s (body exceeds MAX_REWRITE_BODY_BYTES %d after read)",
 				path, maxRewriteBodyBytes)
-			// Drain the rest of the original body so rawBuf has the full raw bytes.
+			// Drain remaining original bytes BEFORE closing so the client
+			// receives the full upstream body, not a truncated prefix.
 			_, _ = io.Copy(&rawBuf, resp.Body)
-			resp.Body = io.NopCloser(&rawBuf)
-			// Leave Content-Encoding intact — we're passing through the original.
+			if gzipReader != nil {
+				gzipReader.Close()
+			}
+			resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(rawBuf.Bytes()))
 			resp.ContentLength = int64(rawBuf.Len())
+			resp.Header.Set("Content-Length", strconv.Itoa(rawBuf.Len()))
 			resp.Header.Del("Transfer-Encoding")
 			logRequest(" [size-cap]")
 			return nil
 		}
+		if gzipReader != nil {
+			gzipReader.Close()
+		}
+		resp.Body.Close()
 
 		var rewritten []byte
 		if isHTML {
@@ -1188,20 +1266,22 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 		// Re-compress rewritten body with gzip if the original was gzip-encoded.
 		// This avoids the bandwidth regression of serving decompressed content.
 		// A pooled gzip.Writer is used to avoid per-request heap allocation.
-		if ce == "gzip" {
+		if ceLower == "gzip" {
 			var buf bytes.Buffer
 			gz := gzipWriterPool.Get().(*gzip.Writer)
 			gz.Reset(&buf)
-			if _, err := gz.Write(rewritten); err == nil {
-				if err := gz.Close(); err == nil {
-					rewritten = buf.Bytes()
-					resp.Header.Set("Content-Encoding", "gzip")
-				}
+			_, werr := gz.Write(rewritten)
+			cerr := gz.Close()
+			if werr == nil && cerr == nil {
+				rewritten = buf.Bytes()
+				resp.Header.Set("Content-Encoding", "gzip")
+				gzipWriterPool.Put(gz)
+			} else {
+				// Serve the rewritten plaintext rather than a gzip header over
+				// uncompressed bytes. Drop the pooled writer; it may be unusable.
+				resp.Header.Del("Content-Encoding")
 			}
-			gzipWriterPool.Put(gz)
 		} else {
-			// Original was not compressed (or was handled above). Remove any
-			// stale encoding header so the client doesn't try to decompress.
 			resp.Header.Del("Content-Encoding")
 		}
 
@@ -1216,13 +1296,26 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 		return nil
 	}
 
+	// Build the per-HTML injection string once — basePath is immutable after startup.
+	script := rewriteScriptFor(basePath)
+	if basePath != "" {
+		startupInjection = `<base href="` + html.EscapeString(basePath) + `/">` +
+			`<script>window.__adaptrBaseInject=true;</script>` +
+			script
+	} else {
+		startupInjection = script
+	}
+
 	mux := http.NewServeMux()
 
-	// /health — liveness check.
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	health := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
+	}
+	// /health — liveness check. Also expose /_adaptr/health so apps that
+	// already serve /health can keep that route via PASSTHROUGH_PATHS=/health.
+	mux.HandleFunc("/health", health)
+	mux.HandleFunc("/_adaptr/health", health)
 
 	// Serve the Service Worker script at <basePath>/sw.js.
 	// The SW intercepts ALL same-origin fetch and navigation requests at the
@@ -1261,57 +1354,7 @@ func runDirectProxy(target string, externalPort int, rewriteHTMLEnabled bool) {
 		rp.ServeHTTP(w, r)
 	})
 
-	addr := fmt.Sprintf("0.0.0.0:%d", externalPort)
-	srv := &http.Server{
-		Addr:    addr,
-		Handler: mux,
-		// No read/write timeouts: streaming responses and long-lived WebSocket
-		// connections would be killed prematurely by a fixed timeout.
-	}
-
-	// Build the per-HTML injection string once — basePath is immutable after startup.
-	// HTML-escape basePath before inserting into the attribute value to prevent XSS.
-	if basePath != "" {
-		startupInjection = `<base href="` + html.EscapeString(basePath) + `/">` +
-			`<script>window.__adaptrBaseInject=true;</script>` +
-			rewriteScript
-	} else {
-		startupInjection = rewriteScript
-	}
-
-	log.Printf("adaptr v%s (commit: %s)", version, gitCommit)
-	log.Printf("adaptr direct mode → %s", target)
-	log.Printf("listening on %s", addr)
-	log.Printf("max rewrite body: %d bytes", maxRewriteBodyBytes)
-	if len(passthroughPaths) > 0 {
-		log.Printf("passthrough paths: %s", strings.Join(passthroughPaths, ", "))
-	}
-	if rewriteHTMLEnabled {
-		log.Printf("html rewriting: enabled (set REWRITE_HTML=false or --rewrite-html=false to disable)")
-		if basePath != "" {
-			log.Printf("base-path injection: enabled (base href=%s/)", basePath)
-		} else {
-			log.Printf("base-path injection: disabled (set --base-path or BASE_PATH to enable)")
-		}
-	} else {
-		log.Printf("html rewriting: disabled")
-	}
-
-	// Graceful shutdown: listen for SIGTERM/SIGINT and drain in-flight requests
-	// before exiting. This prevents request drops on container restarts.
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGTERM, syscall.SIGINT)
-	go func() {
-		<-quit
-		log.Printf("adaptr: shutting down gracefully (30s timeout)")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		srv.Shutdown(ctx) //nolint:errcheck
-	}()
-
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("direct proxy server error: %v", err)
-	}
+	return mux
 }
 
 // isWebSocketUpgrade reports whether the request is an HTTP → WebSocket upgrade.
@@ -1347,6 +1390,16 @@ func proxyWebSocket(w http.ResponseWriter, r *http.Request, target string) {
 	}
 	defer clientConn.Close()
 
+	// Strip the subpath prefix so the upstream sees the path it was built for,
+	// matching the HTTP Director behaviour.
+	if basePath != "" {
+		r.URL.Path = stripBasePath(r.URL.Path, basePath)
+		if r.URL.RawPath != "" {
+			r.URL.RawPath = stripBasePath(r.URL.RawPath, basePath)
+		}
+		r.RequestURI = ""
+	}
+
 	// Forward the original HTTP upgrade request to the upstream.
 	if err := r.Write(upstream); err != nil {
 		log.Printf("adaptr WS write request: %v", err)
@@ -1355,16 +1408,22 @@ func proxyWebSocket(w http.ResponseWriter, r *http.Request, target string) {
 
 	log.Printf("adaptr WS %s %s → connected", r.Method, r.URL.RequestURI())
 
-	// Pipe bytes in both directions until either side closes.
+	// Pipe bytes in both directions. When one side finishes, close both
+	// connections so the other copy cannot hang, then wait for both goroutines.
 	done := make(chan struct{}, 2)
 	go func() {
 		io.Copy(upstream, clientBuf)
+		upstream.Close()
+		clientConn.Close()
 		done <- struct{}{}
 	}()
 	go func() {
 		io.Copy(clientConn, upstream)
+		upstream.Close()
+		clientConn.Close()
 		done <- struct{}{}
 	}()
+	<-done
 	<-done
 }
 
@@ -1392,7 +1451,7 @@ func errorResponse(w http.ResponseWriter, req *http.Request, err error, target s
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(statusCode)
-	fmt.Fprintf(w, errorPageHTML, statusCode, headline, headline, detail, req.URL.RequestURI(), target)
+	fmt.Fprintf(w, errorPageHTML, statusCode, html.EscapeString(headline), html.EscapeString(headline), html.EscapeString(detail), html.EscapeString(req.URL.RequestURI()), html.EscapeString(target))
 }
 
 func isConnectionRefused(err error) bool {
