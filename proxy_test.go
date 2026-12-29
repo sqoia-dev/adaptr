@@ -198,6 +198,95 @@ func TestProxyGzipSizeCapPassesThroughFullBody(t *testing.T) {
 	}
 }
 
+func TestProxyPassthroughTrailingSlashPrefix(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<html><head></head><body>api</body></html>`)
+	}))
+	defer upstream.Close()
+
+	cfg := defaultProxyConfig()
+	cfg.target = strings.TrimPrefix(upstream.URL, "http://")
+	cfg.passthroughPaths = parsePassthroughPaths("/api/")
+	proxy := httptest.NewServer(newDirectProxyHandler(cfg))
+	defer proxy.Close()
+
+	resp, err := http.Get(proxy.URL + "/api/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "__adaptr_base") {
+		t.Fatalf("PASSTHROUGH_PATHS=/api/ should skip rewriting /api/v1: %s", body)
+	}
+}
+
+func TestProxySizeCapStreamsRemainder(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		w.Write(bytes.Repeat([]byte("x"), 32))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		close(started)
+		<-release
+		w.Write([]byte("tail"))
+	}))
+	defer upstream.Close()
+
+	cfg := defaultProxyConfig()
+	cfg.target = strings.TrimPrefix(upstream.URL, "http://")
+	cfg.maxRewriteBodyBytes = 16
+	proxy := httptest.NewServer(newDirectProxyHandler(cfg))
+	defer proxy.Close()
+
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		resp, err := http.Get(proxy.URL + "/stream.js")
+		got <- result{resp: resp, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream never started")
+	}
+
+	// ModifyResponse must return before the client sees headers. If the
+	// remainder is fully buffered, Get stays blocked until release is closed.
+	var resp *http.Response
+	select {
+	case r := <-got:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		resp = r.resp
+	case <-time.After(500 * time.Millisecond):
+		close(release)
+		t.Fatal("response headers blocked; size-cap remainder was fully buffered")
+	}
+	defer resp.Body.Close()
+
+	close(release)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(bytes.Repeat([]byte("x"), 32), []byte("tail")...)
+	if !bytes.Equal(body, want) {
+		t.Fatalf("streamed size-cap body = %q, want %q", body, want)
+	}
+}
+
 func TestProxyPassthroughDoesNotRewrite(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")

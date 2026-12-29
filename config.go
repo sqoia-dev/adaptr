@@ -58,6 +58,14 @@ func parsePassthroughPaths(raw string) []string {
 		if !strings.HasPrefix(p, "/") {
 			p = "/" + p
 		}
+		// Trailing slashes are insignificant for prefix matching. "/api/"
+		// should still match "/api" and "/api/v1".
+		if p != "/" {
+			p = strings.TrimRight(p, "/")
+		}
+		if p == "" {
+			continue
+		}
 		out = append(out, p)
 	}
 	return out
@@ -119,7 +127,10 @@ func pathMatchesPrefix(reqPath, prefix string) bool {
 	if prefix == "" {
 		return false
 	}
-	if prefix == "/" {
+	if prefix != "/" {
+		prefix = strings.TrimRight(prefix, "/")
+	}
+	if prefix == "" || prefix == "/" {
 		return true
 	}
 	if reqPath == prefix {

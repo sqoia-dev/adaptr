@@ -31,7 +31,6 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1193,12 +1192,9 @@ func newDirectProxyHandler(cfg proxyConfig) http.Handler {
 			gr, err := gzip.NewReader(rawReader)
 			if err != nil {
 				log.Printf("rewrite: gzip reader error for %s: %v", path, err)
-				_, _ = io.Copy(&rawBuf, resp.Body)
-				resp.Body.Close()
-				resp.Body = io.NopCloser(&rawBuf)
-				resp.ContentLength = int64(rawBuf.Len())
-				resp.Header.Set("Content-Length", strconv.Itoa(rawBuf.Len()))
-				resp.Header.Del("Transfer-Encoding")
+				resp.Body = prefixBody(rawBuf.Bytes(), resp.Body)
+				resp.ContentLength = -1
+				resp.Header.Del("Content-Length")
 				logRequest("")
 				return nil
 			}
@@ -1225,17 +1221,14 @@ func newDirectProxyHandler(cfg proxyConfig) http.Handler {
 		if int64(len(original)) > maxRewriteBodyBytes {
 			log.Printf("rewrite: skipping %s (body exceeds MAX_REWRITE_BODY_BYTES %d after read)",
 				path, maxRewriteBodyBytes)
-			// Drain remaining original bytes BEFORE closing so the client
-			// receives the full upstream body, not a truncated prefix.
-			_, _ = io.Copy(&rawBuf, resp.Body)
 			if gzipReader != nil {
 				gzipReader.Close()
 			}
-			resp.Body.Close()
-			resp.Body = io.NopCloser(bytes.NewReader(rawBuf.Bytes()))
-			resp.ContentLength = int64(rawBuf.Len())
-			resp.Header.Set("Content-Length", strconv.Itoa(rawBuf.Len()))
-			resp.Header.Del("Transfer-Encoding")
+			// Replay the raw bytes already consumed, then stream the unread
+			// remainder. Do not buffer the rest of a chunked/unbounded body.
+			resp.Body = prefixBody(rawBuf.Bytes(), resp.Body)
+			resp.ContentLength = -1
+			resp.Header.Del("Content-Length")
 			logRequest(" [size-cap]")
 			return nil
 		}
@@ -1452,6 +1445,20 @@ func errorResponse(w http.ResponseWriter, req *http.Request, err error, target s
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(statusCode)
 	fmt.Fprintf(w, errorPageHTML, statusCode, html.EscapeString(headline), html.EscapeString(headline), html.EscapeString(detail), html.EscapeString(req.URL.RequestURI()), html.EscapeString(target))
+}
+
+// prefixBody replays already-consumed raw bytes, then streams the unread
+// remainder of the original body. Close still closes the upstream body.
+func prefixBody(prefix []byte, rest io.ReadCloser) io.ReadCloser {
+	return &prefixedBody{
+		Reader: io.MultiReader(bytes.NewReader(prefix), rest),
+		Closer: rest,
+	}
+}
+
+type prefixedBody struct {
+	io.Reader
+	io.Closer
 }
 
 func isConnectionRefused(err error) bool {

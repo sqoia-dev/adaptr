@@ -52,11 +52,17 @@ func TestPathMatchesPrefix(t *testing.T) {
 	if !pathMatchesPrefix("/api", "/api") {
 		t.Fatal("exact prefix should match")
 	}
+	if !pathMatchesPrefix("/api/v1", "/api/") {
+		t.Fatal("trailing-slash prefix should still match descendants")
+	}
+	if !pathMatchesPrefix("/api", "/api/") {
+		t.Fatal("trailing-slash prefix should match the path without the slash")
+	}
 }
 
 func TestParsePassthroughPaths(t *testing.T) {
-	got := parsePassthroughPaths("api, /static,")
-	if len(got) != 2 || got[0] != "/api" || got[1] != "/static" {
+	got := parsePassthroughPaths("api, /static, /api/")
+	if len(got) != 3 || got[0] != "/api" || got[1] != "/static" || got[2] != "/api" {
 		t.Fatalf("got %#v", got)
 	}
 }
