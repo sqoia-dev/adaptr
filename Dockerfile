@@ -16,7 +16,7 @@ FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata wget
 
-RUN addgroup -S adaptr && adduser -S adaptr -G adaptr
+RUN addgroup -S -g 65532 adaptr && adduser -S -u 65532 -G adaptr adaptr
 
 WORKDIR /app
 COPY --from=builder /build/adaptr .

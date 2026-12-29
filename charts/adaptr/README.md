@@ -53,7 +53,7 @@ In your existing Deployment's container list, add:
 
 ```yaml
 - name: adaptr
-  image: ghcr.io/sqoia-dev/adaptr:0.3.0
+  image: ghcr.io/sqoia-dev/adaptr:0.4.0
   ports:
     - containerPort: 8080
   env:
@@ -70,7 +70,7 @@ In your existing Deployment's container list, add:
 | Parameter | Description | Default |
 |---|---|---|
 | `image.repository` | Container image repository | `ghcr.io/sqoia-dev/adaptr` |
-| `image.tag` | Image tag | `"0.3.0"` |
+| `image.tag` | Image tag | `"0.4.0"` |
 | `image.pullPolicy` | Pull policy | `IfNotPresent` |
 | `config.target` | Upstream address to proxy (required) | `""` |
 | `config.basePath` | URL subpath prefix (e.g. `/myapp`) | `""` |
@@ -102,8 +102,10 @@ All Pods run with a hardened security context:
 
 ## Health Checks
 
-adaptr exposes a `/health` endpoint that returns `{"status":"ok"}` when the
-process is running.  Both liveness and readiness probes target this endpoint.
+adaptr exposes `/health` and `/_adaptr/health`. Both return `{"status":"ok"}`
+when the process is running. Liveness and readiness probes target `/health`.
+Use `/_adaptr/health` if the upstream app already serves `/health` and that
+path is listed in `config.passthroughPaths`.
 
 The `/health` check verifies adaptr is alive — it does not check upstream
 connectivity.  If the upstream target is temporarily unreachable, adaptr

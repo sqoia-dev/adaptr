@@ -18,3 +18,8 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: go build -o adaptr .
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - run: helm lint charts/adaptr
+      - run: helm template adaptr charts/adaptr --set config.target=127.0.0.1:3000 --set config.basePath=/myapp >/dev/null
