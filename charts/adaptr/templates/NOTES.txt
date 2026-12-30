@@ -63,7 +63,7 @@ LOGS
 
 UPGRADE
 -------
-  helm upgrade {{ .Release.Name }} adaptr/adaptr \
+  helm upgrade {{ .Release.Name }} oci://ghcr.io/sqoia-dev/charts/adaptr \
     --set image.tag=<new-version> \
     -n {{ .Release.Namespace }}
 
