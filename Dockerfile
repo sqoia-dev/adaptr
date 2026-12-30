@@ -4,7 +4,7 @@ FROM golang:1.24-alpine AS builder
 WORKDIR /build
 
 COPY go.mod ./
-COPY main.go ./
+COPY *.go ./
 
 ARG GIT_COMMIT=unknown
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
