@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -153,10 +156,127 @@ func TestRewriteImportMaps(t *testing.T) {
 
 func TestRewriteScriptAvoidsDoublePrefix(t *testing.T) {
 	script := rewriteScriptFor("/myapp")
-	if !strings.Contains(script, `u===b||u.startsWith(b+'/')`) {
-		t.Fatalf("rewriteURL should skip paths that already include the base: %s", script)
+	if !strings.Contains(script, `u.startsWith(p+'?')||u.startsWith(p+'#')`) {
+		t.Fatalf("hasBase should treat query and fragment as base-path boundaries: %s", script)
 	}
 	if strings.Contains(script, `window.location.pathname.replace`) {
 		t.Fatalf("configured base path should not be inferred from window.location")
+	}
+}
+
+func TestHistoryURLChecksPreserveQueryAndFragment(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is required to execute the interceptor script")
+	}
+
+	script := rewriteScriptFor("/myapp")
+	script = strings.TrimPrefix(script, "<script>")
+	script = strings.TrimSuffix(script, "</script>")
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history_check.js")
+	src := `
+const calls = [];
+const loc = {
+  pathname: '/myapp/dashboard',
+  search: '',
+  hash: '',
+  origin: 'http://example.test',
+  host: 'example.test',
+  href: 'http://example.test/myapp/dashboard',
+  replace() {},
+  assign() {},
+};
+function Location() {}
+Location.prototype.replace = function() {};
+Location.prototype.assign = function() {};
+Object.defineProperty(Location.prototype, 'href', {
+  get() { return loc.href; },
+  set(v) { loc.href = v; },
+  configurable: true,
+});
+const history = {
+  pushState(s, t, u) { calls.push(['push', u]); loc.href = String(u); },
+  replaceState(s, t, u) { calls.push(['replace', u]); loc.href = String(u); },
+};
+const sessionStorage = {
+  data: {},
+  getItem(k) { return this.data[k] || null; },
+  setItem(k, v) { this.data[k] = String(v); },
+};
+const document = {
+  readyState: 'complete',
+  documentElement: {},
+  addEventListener() {},
+};
+function MutationObserver() {}
+MutationObserver.prototype.observe = function() {};
+function XMLHttpRequest() {}
+XMLHttpRequest.prototype.open = function() {};
+function WebSocket() {}
+WebSocket.prototype = {};
+WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+function EventSource() {}
+EventSource.prototype = {};
+const window = {
+  location: loc,
+  history,
+  sessionStorage,
+  fetch() {},
+  WebSocket,
+  EventSource,
+  addEventListener() {},
+  dispatchEvent() {},
+  __adaptrBaseInject: true,
+};
+global.window = window;
+global.history = history;
+global.document = document;
+global.sessionStorage = sessionStorage;
+global.Location = Location;
+global.MutationObserver = MutationObserver;
+global.XMLHttpRequest = XMLHttpRequest;
+global.WebSocket = WebSocket;
+global.EventSource = EventSource;
+global.navigator = {};
+global.PopStateEvent = function() {};
+` + script + `
+function last(kind) {
+  for (let i = calls.length - 1; i >= 0; i--) {
+    if (calls[i][0] === kind) return calls[i][1];
+  }
+  return null;
+}
+const cases = [
+  ['/myapp?tab=settings', '/myapp?tab=settings'],
+  ['/myapp#section', '/myapp#section'],
+  ['/myapp/dashboard?tab=settings', '/myapp/dashboard?tab=settings'],
+  ['/dashboard?tab=settings', '/myapp/dashboard?tab=settings'],
+  ['/myapp', '/myapp'],
+  ['/myapplication', '/myapp/myapplication'],
+];
+for (const [input, want] of cases) {
+  history.pushState(null, '', input);
+  const got = last('push');
+  if (got !== want) {
+    console.error('pushState(' + input + ') => ' + got + ', want ' + want);
+    process.exit(1);
+  }
+  history.replaceState(null, '', input);
+  const gotReplace = last('replace');
+  if (gotReplace !== want) {
+    console.error('replaceState(' + input + ') => ' + gotReplace + ', want ' + want);
+    process.exit(1);
+  }
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, path)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("interceptor history checks failed: %v\n%s", err, out)
 	}
 }

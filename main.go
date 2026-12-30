@@ -261,7 +261,10 @@ func rewriteScriptFor(configuredBase string) string {
 	if configuredBase != "" {
 		baseInit = `var sk='__adaptr_base';var b='` + configuredBase + `';sessionStorage.setItem(sk,b);`
 	}
-	return rewriteScriptPrefix + baseInit + rewriteScriptSuffix
+	// Treat ?, #, and / as boundaries so already-prefixed URLs such as
+	// /myapp?tab=settings are not rewritten to /myapp/myapp?tab=settings.
+	hasBase := `var hasBase=function(u,p){p=p||b;return typeof u==='string'&&(u===p||u.startsWith(p+'/')||u.startsWith(p+'?')||u.startsWith(p+'#'))};`
+	return rewriteScriptPrefix + baseInit + hasBase + rewriteScriptSuffix
 }
 
 const rewriteScriptPrefix = `<script>(function(){`
@@ -327,14 +330,14 @@ const rewriteScriptSuffix = `` +
 	// above. We do NOT dispatch a synthetic popstate event — that causes React
 	// Router to re-read pathname and break routing.
 	`history.pushState=function(s,t,u){` +
-	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&u!==b&&!u.startsWith(b+'/')){u=b+u}` +
+	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!hasBase(u)){u=b+u}` +
 	`return oPS(s,t,u)};` +
 	// replaceState patch: same logic as pushState patch. oRS is the original
 	// (unpatched) replaceState saved above. The readystatechange handler's
 	// oRS(null,'',cl+qs+hh) call uses the saved original oRS, so the initial
 	// URL strip still works correctly — it does NOT go through this patch.
 	`history.replaceState=function(s,t,u){` +
-	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&u!==b&&!u.startsWith(b+'/')){u=b+u}` +
+	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!hasBase(u)){u=b+u}` +
 	`return oRS(s,t,u)};` +
 	// Location prototype patches: intercept window.location.replace(),
 	// window.location.assign(), and window.location.href= assignments that
@@ -349,7 +352,7 @@ const rewriteScriptSuffix = `` +
 	// can convert it to a pushState + popstate instead of a full navigation.
 	`var interceptNav=function(url){` +
 	`if(typeof url!=='string')return null;` +
-	`if(url.startsWith('/')&&!url.startsWith('//')&&!url.startsWith(b+'/')&&url!==b){return url}` +
+	`if(url.startsWith('/')&&!url.startsWith('//')&&!hasBase(url)){return url}` +
 	`try{var parsed=new URL(url);` +
 	`if(parsed.origin===window.location.origin&&` +
 	`!parsed.pathname.startsWith(b+'/')&&parsed.pathname!==b){` +
@@ -414,10 +417,10 @@ const rewriteScriptSuffix = `` +
 	`var rewriteURL=function(u){` +
 	`if(typeof u!=='string')return u;` +
 	`if(u.startsWith('/')&&!u.startsWith('//')){` +
-	`if(u===b||u.startsWith(b+'/')||u.startsWith(b+'?')||u.startsWith(b+'#'))return u;` +
+	`if(hasBase(u))return u;` +
 	`return b+u}` +
 	`var o=window.location.origin+'/';` +
-	`if(u.startsWith(o)&&u!==window.location.origin+b&&!u.startsWith(window.location.origin+b+'/')){` +
+	`if(u.startsWith(o)&&!hasBase(u,window.location.origin+b)){` +
 	`return window.location.origin+b+'/'+u.slice(o.length)}` +
 	`return u};` +
 	// Patch fetch: handle both string URLs and Request objects.
@@ -444,11 +447,12 @@ const rewriteScriptSuffix = `` +
 	// because the protocol component (ws vs wss) may differ from http/https.
 	`var W=window.WebSocket;window.WebSocket=function(u,p){` +
 	`if(typeof u==='string'){` +
-	`if(u.startsWith('/')&&!u.startsWith('//')){if(u!==b&&!u.startsWith(b+'/'))u=b+u}` +
+	`if(u.startsWith('/')&&!u.startsWith('//')){if(!hasBase(u))u=b+u}` +
 	`else{` +
 	// Path 1: same-origin check via derived ws:// / wss:// origin prefix.
 	`var wo=window.location.origin.replace(/^http/,'ws')+'/';` +
-	`if(u.startsWith(wo)&&!u.startsWith(window.location.origin.replace(/^http/,'ws')+b+'/')){` +
+	`var wb=window.location.origin.replace(/^http/,'ws')+b;` +
+	`if(u.startsWith(wo)&&!hasBase(u,wb)){` +
 	`u=window.location.origin.replace(/^http/,'ws')+b+'/'+u.slice(wo.length)` +
 	`}else if(u.startsWith('ws://')||u.startsWith('wss://')){` +
 	// Path 2: parse the URL and check if host matches window.location.host.
@@ -476,7 +480,7 @@ const rewriteScriptSuffix = `` +
 	`if(t==='LINK'||t==='SCRIPT'||t==='IMG'){` +
 	`var a=t==='LINK'?'href':'src';` +
 	`var v=n.getAttribute(a);` +
-	`if(v&&v.startsWith('/')&&!v.startsWith('//')&&v!==b&&!v.startsWith(b+'/')){n.setAttribute(a,b+v)}}` +
+	`if(v&&v.startsWith('/')&&!v.startsWith('//')&&!hasBase(v)){n.setAttribute(a,b+v)}}` +
 	`})})}).observe(document.documentElement,{childList:true,subtree:true});` +
 	// Click interceptor for <a> tags with absolute href paths.
 	// AnythingLLM's workspace sidebar uses raw <a href="/workspace/slug">
@@ -511,8 +515,8 @@ const rewriteScriptSuffix = `` +
 	`if('serviceWorker' in navigator){` +
 	`var oSWR=navigator.serviceWorker.register.bind(navigator.serviceWorker);` +
 	`navigator.serviceWorker.register=function(u,o){` +
-	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&u!==b&&!u.startsWith(b+'/'))u=b+u;` +
-	`if(o&&o.scope&&typeof o.scope==='string'&&o.scope.startsWith('/')&&o.scope!==b&&!o.scope.startsWith(b+'/'))o.scope=b+o.scope;` +
+	`if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!hasBase(u))u=b+u;` +
+	`if(o&&o.scope&&typeof o.scope==='string'&&o.scope.startsWith('/')&&!hasBase(o.scope))o.scope=b+o.scope;` +
 	`return oSWR(u,o)};` +
 	`}` +
 	`})()</script>`
